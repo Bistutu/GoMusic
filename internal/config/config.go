@@ -15,16 +15,19 @@ type Config struct {
 	Addr, StaticDir, MySQLDSN, RedisAddr, RedisPassword string
 	RedisDB, MaxSongs, Concurrency                      int
 	RequestTimeout, UpstreamTimeout, CacheTTL           time.Duration
-	AllowedOrigins                                      []string
-	StatsToken                                          string
-	StatsCookieSecure                                   bool
+	// ResolveCacheTTL controls short-link redirect caching; 0 disables it.
+	ResolveCacheTTL   time.Duration
+	AllowedOrigins    []string
+	StatsToken        string
+	StatsCookieSecure bool
 }
 
 func Load() (Config, error) { return FromEnv(os.Getenv) }
 
 func FromEnv(get func(string) string) (Config, error) {
 	c := Config{Addr: ":8081", StaticDir: "static/dist", MaxSongs: 10000, Concurrency: 4,
-		RequestTimeout: 90 * time.Second, UpstreamTimeout: 12 * time.Second, CacheTTL: 30 * 24 * time.Hour}
+		RequestTimeout: 90 * time.Second, UpstreamTimeout: 12 * time.Second, CacheTTL: 30 * 24 * time.Hour,
+		ResolveCacheTTL: 10 * time.Minute}
 	for key, dest := range map[string]*string{"GOMUSIC_ADDR": &c.Addr, "GOMUSIC_STATIC_DIR": &c.StaticDir,
 		"MYSQL_DSN": &c.MySQLDSN, "REDIS_ADDR": &c.RedisAddr, "REDIS_PASSWORD": &c.RedisPassword, "GOMUSIC_STATS_TOKEN": &c.StatsToken,
 	} {
@@ -63,6 +66,14 @@ func FromEnv(get func(string) string) (Config, error) {
 			}
 			*dest = d
 		}
+	}
+	// ResolveCacheTTL allows 0 / 0s to explicitly disable short-link redirect caching.
+	if value := strings.TrimSpace(get("GOMUSIC_RESOLVE_CACHE_TTL")); value != "" {
+		d, err := time.ParseDuration(value)
+		if err != nil || d < 0 {
+			return c, fmt.Errorf("invalid GOMUSIC_RESOLVE_CACHE_TTL")
+		}
+		c.ResolveCacheTTL = d
 	}
 	if get("GOMUSIC_DISABLE_DB") == "1" {
 		c.MySQLDSN = ""
