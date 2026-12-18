@@ -99,7 +99,17 @@ func TestTimeoutAndUpstreamErrors(t *testing.T) {
 	for _, tt := range []struct {
 		err    error
 		status int
-	}{{context.DeadlineExceeded, 504}, {errors.New("internal DSN secret"), 502}, {logic.ErrInvalidLink, 400}, {logic.ErrPrivatePlaylist, 403}} {
+	}{
+		{context.DeadlineExceeded, 504},
+		{errors.New("internal DSN secret"), 502},
+		{logic.ErrInvalidLink, 400},
+		{logic.ErrPrivatePlaylist, 403},
+		{logic.ErrNotFound, 404},
+		{logic.ErrRateLimited, 429},
+		{logic.ErrUpstreamBlocked, 502},
+		{errors.Join(logic.ErrNotFound, logic.ErrRateLimited), 429},
+		{errors.Join(logic.ErrNotFound, logic.ErrUpstreamBlocked), 502},
+	} {
 		cfg, _ := config.FromEnv(func(string) string { return "" })
 		router := NewRouterWithService(fetchFunc(func(context.Context, string, logic.Options) (*models.SongList, error) { return nil, tt.err }), cfg, nil)
 		req := httptest.NewRequest("POST", "/songlist", strings.NewReader("url=https://y.qq.com/n/ryqq/playlist/1"))
@@ -107,8 +117,43 @@ func TestTimeoutAndUpstreamErrors(t *testing.T) {
 		out := httptest.NewRecorder()
 		router.ServeHTTP(out, req)
 		if out.Code != tt.status || strings.Contains(out.Body.String(), "secret") {
-			t.Fatalf("status or information leak: %d %s", out.Code, out.Body.String())
+			t.Fatalf("err=%v status or information leak: %d %s", tt.err, out.Code, out.Body.String())
 		}
+	}
+}
+
+func TestMusicHandlerEdgeCases(t *testing.T) {
+	cfg, _ := config.FromEnv(func(string) string { return "" })
+	router := NewRouterWithService(fetchFunc(func(context.Context, string, logic.Options) (*models.SongList, error) {
+		return nil, context.Canceled
+	}), cfg, nil)
+
+	// Invalid order query param.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/songlists?order=shuffle", strings.NewReader(`{"url":"https://y.qq.com/n/ryqq/playlist/1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	out := httptest.NewRecorder()
+	router.ServeHTTP(out, req)
+	if out.Code != http.StatusBadRequest {
+		t.Fatalf("invalid order: got %d", out.Code)
+	}
+
+	// Oversized form body triggers requestError MaxBytesError path.
+	bigForm := "url=" + strings.Repeat("a", 9000)
+	req = httptest.NewRequest(http.MethodPost, "/songlist", strings.NewReader(bigForm))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	out = httptest.NewRecorder()
+	router.ServeHTTP(out, req)
+	if out.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized form: got %d", out.Code)
+	}
+
+	// Canceled request returns silently without writing error JSON.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/songlists", strings.NewReader(`{"url":"https://y.qq.com/n/ryqq/playlist/1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	out = httptest.NewRecorder()
+	router.ServeHTTP(out, req)
+	if strings.TrimSpace(out.Body.String()) != "" {
+		t.Fatalf("canceled request should not write body, got %q", out.Body.String())
 	}
 }
 func TestHealthAndFrontend(t *testing.T) {

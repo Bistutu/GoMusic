@@ -1,6 +1,8 @@
 package logic
 
 import (
+	"GoMusic/internal/musicurl"
+	"GoMusic/misc/models"
 	"context"
 	"encoding/json"
 	"errors"
@@ -133,4 +135,414 @@ func TestKugouCodeRetrievesPublicPlaylist(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKugouCodeErrorClassificationAndEdgeCases(t *testing.T) {
+	t.Run("http-status-errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code int
+			want error
+		}{
+			{"403-blocked", http.StatusForbidden, ErrUpstreamBlocked},
+			{"429-rate-limited", http.StatusTooManyRequests, ErrRateLimited},
+			{"404-not-found", http.StatusNotFound, ErrNotFound},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := testService(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader("err")), Header: make(http.Header), Request: r}, nil
+				})
+				_, err := s.kugouCode(context.Background(), "40725013")
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got err=%v, want %v", err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("html-challenge-page", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("<html><body>安全验证 captcha</body></html>")), Header: make(http.Header), Request: r}, nil
+		})
+		_, err := s.kugouCode(context.Background(), "40725013")
+		if !errors.Is(err, ErrUpstreamBlocked) {
+			t.Fatalf("got err=%v, want ErrUpstreamBlocked", err)
+		}
+	})
+
+	t.Run("inline-exceeds-count-warns", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			return response(r, map[string]any{
+				"status": 1,
+				"data": map[string]any{
+					"info": map[string]any{"type": 4, "name": "Code list", "count": 1},
+					"list": regressionSongs("kugou", 1, 2),
+				},
+			}), nil
+		})
+		list, err := s.kugouCode(context.Background(), "40725013")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Tracks) != 2 || len(list.Warnings) == 0 {
+			t.Fatalf("expected warning for count mismatch, got tracks=%d warnings=%v", len(list.Tracks), list.Warnings)
+		}
+	})
+
+	t.Run("inline-empty-known-zero", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			return response(r, map[string]any{
+				"status": 1,
+				"data": map[string]any{
+					"info": map[string]any{"type": 4, "name": "Empty list", "count": 0},
+					"list": []map[string]any{},
+				},
+			}), nil
+		})
+		list, err := s.kugouCode(context.Background(), "40725013")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if list.Name != "Empty list" || len(list.Tracks) != 0 {
+			t.Fatalf("unexpected list: %#v", list)
+		}
+	})
+
+	t.Run("empty-inline-fallback-error-returns-err", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "t.kugou.com" {
+				return response(r, map[string]any{
+					"status": 1,
+					"data": map[string]any{
+						"info": map[string]any{"type": 4, "name": "Empty", "count": 5, "global_collection_id": "collection_3_606105881_4_0"},
+						"list": []map[string]any{},
+					},
+				}), nil
+			}
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("blocked")), Header: make(http.Header), Request: r}, nil
+		})
+		_, err := s.kugouCode(context.Background(), "40725013")
+		if !errors.Is(err, ErrUpstreamBlocked) {
+			t.Fatalf("got err=%v, want ErrUpstreamBlocked", err)
+		}
+	})
+
+	t.Run("inline-partial-fallback-error-warns", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "t.kugou.com" {
+				return response(r, map[string]any{
+					"status": 1,
+					"data": map[string]any{
+						"info": map[string]any{"type": 4, "name": "Partial", "count": 5, "global_collection_id": "collection_3_606105881_4_0"},
+						"list": regressionSongs("kugou", 1, 2),
+					},
+				}), nil
+			}
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("rate")), Header: make(http.Header), Request: r}, nil
+		})
+		list, err := s.kugouCode(context.Background(), "40725013")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Tracks) != 2 || len(list.Warnings) == 0 {
+			t.Fatalf("expected partial tracks with warning, got tracks=%d warnings=%v", len(list.Tracks), list.Warnings)
+		}
+	})
+}
+
+func TestKugouCommonParamsRandomAndFallback(t *testing.T) {
+	first := kugouCommonParams()
+	second := kugouCommonParams()
+	mid1, uuid1 := first.Get("mid"), first.Get("uuid")
+	mid2, uuid2 := second.Get("mid"), second.Get("uuid")
+	if len(mid1) != 32 || len(uuid1) != 32 {
+		t.Fatalf("expected 32-char hex mid/uuid, got mid=%q uuid=%q", mid1, uuid1)
+	}
+	if mid1 == first.Get("clienttime") || uuid1 == first.Get("clienttime") || mid1 == uuid1 {
+		t.Fatalf("mid/uuid should not reuse clienttime or equal each other: %v", first)
+	}
+	if mid1 == mid2 || uuid1 == uuid2 {
+		t.Fatalf("expected distinct random values across calls: %v vs %v", first, second)
+	}
+
+	orig := kugouRandRead
+	t.Cleanup(func() { kugouRandRead = orig })
+	kugouRandRead = func([]byte) (int, error) {
+		return 0, errors.New("rand unavailable")
+	}
+	fallback := kugouRandomHex(16)
+	if fallback == "" {
+		t.Fatal("expected non-empty fallback hex")
+	}
+}
+
+func TestKugouDispatchAndResolve(t *testing.T) {
+	t.Run("resolve-error-classified", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("blocked")), Header: make(http.Header), Request: r}, nil
+		})
+		link, err := musicurl.Parse("https://kugou.com/share/zlist.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.kugou(context.Background(), link)
+		if !errors.Is(err, ErrUpstreamBlocked) {
+			t.Fatalf("got err=%v, want ErrUpstreamBlocked", err)
+		}
+	})
+
+	t.Run("resolve-succeeds-dispatches", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "kugou.com" {
+				return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"https://www.kugou.com/yy/special/single/12345.html"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}
+			if strings.Contains(r.URL.Path, "/info") {
+				return response(r, map[string]any{"status": 1, "data": map[string]any{"specialname": "Resolved", "songcount": 1}}), nil
+			}
+			return regressionKugouPage(r, 1, regressionSongs("kugou", 1, 1)), nil
+		})
+		link, err := musicurl.Parse("https://kugou.com/share/zlist.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.kugou(context.Background(), link)
+		if err != nil || list.Name != "Resolved" {
+			t.Fatalf("got list=%#v err=%v", list, err)
+		}
+	})
+
+	t.Run("resolve-missing-id", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "kugou.com" {
+				return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"https://www.kugou.com/"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header), Request: r}, nil
+		})
+		link, err := musicurl.Parse("https://kugou.com/share/zlist.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.kugou(context.Background(), link)
+		if !errors.Is(err, ErrInvalidLink) {
+			t.Fatalf("got err=%v, want ErrInvalidLink", err)
+		}
+	})
+
+	t.Run("direct-collection-and-special-and-default", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/info") {
+				return response(r, map[string]any{"status": 1, "data": map[string]any{"specialname": "Direct", "songcount": 1}}), nil
+			}
+			return regressionKugouPage(r, 1, regressionSongs("kugou", 1, 1)), nil
+		})
+		colLink, err := musicurl.Parse("https://activity.kugou.com/share/index.html?global_specialid=collection_3_606105881_4_0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.kugou(context.Background(), colLink); err != nil {
+			t.Fatalf("collection dispatch failed: %v", err)
+		}
+		specLink, err := musicurl.Parse("https://www.kugou.com/yy/special/single/12345.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.kugou(context.Background(), specLink); err != nil {
+			t.Fatalf("special dispatch failed: %v", err)
+		}
+		if _, err := s.kugou(context.Background(), musicurl.Link{Provider: musicurl.Kugou, Kind: "unknown", ID: "1"}); !errors.Is(err, ErrInvalidLink) {
+			t.Fatalf("expected ErrInvalidLink for unknown kind, got %v", err)
+		}
+	})
+}
+
+func TestKugouHelpersAndTrack(t *testing.T) {
+	track := (kugouSong{Hash: "h1", Filename: "Artist - Filename Song"}).track()
+	if track.Title != "Filename Song" || len(track.Artists) != 1 || track.Artists[0] != "Artist" {
+		t.Fatalf("unexpected track from filename: %#v", track)
+	}
+
+	if isKugouChallengeHTML([]byte(`{"status":0}`)) {
+		t.Fatal("JSON must not be classified as challenge HTML")
+	}
+	if isKugouChallengeHTML([]byte(`<html><body>hello world</body></html>`)) {
+		t.Fatal("plain HTML must not be classified as challenge HTML")
+	}
+	if !isKugouChallengeHTML([]byte(`  <html><title>Access Denied</title></html>`)) {
+		t.Fatal("expected challenge HTML detection")
+	}
+
+	for _, tc := range []struct {
+		msg  string
+		want error
+	}{
+		{"请求过于频繁", ErrRateLimited},
+		{"触发安全验证", ErrUpstreamBlocked},
+		{"歌单不存在", ErrNotFound},
+		{"歌单未公开", ErrPrivatePlaylist},
+	} {
+		if err := kugouBusinessError(tc.msg); !errors.Is(err, tc.want) {
+			t.Fatalf("msg=%q got=%v want=%v", tc.msg, err, tc.want)
+		}
+	}
+	if err := kugouBusinessError("unknown"); err == nil {
+		t.Fatal("expected error for unknown business message")
+	}
+	if err := kugouBusinessError("playlist size limit exceeded"); errors.Is(err, ErrRateLimited) {
+		t.Fatalf("bare 'limit' must not classify as ErrRateLimited: %v", err)
+	}
+
+	if !strings.Contains(kugouPageErrorWarning(ErrRateLimited), "频率限制") {
+		t.Fatal("missing rate limit warning")
+	}
+	if !strings.Contains(kugouPageErrorWarning(ErrUpstreamBlocked), "受限") {
+		t.Fatal("missing blocked warning")
+	}
+	if !strings.Contains(kugouPageErrorWarning(ErrNotFound), "不存在") {
+		t.Fatal("missing not found warning")
+	}
+	if !strings.Contains(kugouPageErrorWarning(errors.New("boom")), "未完成") {
+		t.Fatal("missing default warning")
+	}
+
+	if kugouMatchesPreview(&models.SongList{Tracks: []models.Track{{ID: "a"}}}, nil) {
+		t.Fatal("nil candidate must not match preview")
+	}
+}
+
+func TestKugouPagesErrorClassificationAndDedupe(t *testing.T) {
+	t.Run("page1-canceled-after-info-skips-song-fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		pageCalls := 0
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/info") {
+				cancel()
+				return nil, context.Canceled
+			}
+			pageCalls++
+			return nil, fmt.Errorf("should not fetch page after cancel")
+		})
+		_, err := s.kugouPages(ctx, "12345", false)
+		if !errors.Is(err, context.Canceled) || pageCalls != 0 {
+			t.Fatalf("got err=%v pageCalls=%d, want context.Canceled and 0 calls", err, pageCalls)
+		}
+	})
+
+	t.Run("page1-errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			want   error
+		}{
+			{"http-429", http.StatusTooManyRequests, "limit", ErrRateLimited},
+			{"http-403", http.StatusForbidden, "deny", ErrUpstreamBlocked},
+			{"http-404", http.StatusNotFound, "missing", ErrNotFound},
+			{"challenge-html", 200, "<html><body>waf challenge</body></html>", ErrUpstreamBlocked},
+			{"bad-json", 200, "not-json", nil},
+			{"biz-rate-limit", 200, `{"status":0,"error":"请求过于频繁"}`, ErrRateLimited},
+			{"biz-blocked", 200, `{"status":0,"errmsg":"需要安全验证"}`, ErrUpstreamBlocked},
+			{"biz-not-found", 200, `{"status":0,"error":"歌单不存在"}`, ErrNotFound},
+			{"biz-private", 200, `{"status":0,"error":"歌单未公开"}`, ErrPrivatePlaylist},
+			{"biz-generic", 200, `{"status":0,"error":"other"}`, nil},
+			{"nil-data", 200, `{"status":1,"data":null}`, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := testService(func(r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Path, "/info") {
+						return response(r, map[string]any{"status": 0}), nil
+					}
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header), Request: r}, nil
+				})
+				_, err := s.kugouPages(context.Background(), "12345", false)
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Fatalf("got err=%v want=%v", err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("page2-partial-warnings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    string
+			wantSub string
+		}{
+			{"http-429", http.StatusTooManyRequests, "limit", "频率限制"},
+			{"http-403", http.StatusForbidden, "deny", "受限"},
+			{"http-404", http.StatusNotFound, "missing", "不存在"},
+			{"challenge-html", 200, "<html><body>captcha</body></html>", "受限"},
+			{"bad-json", 200, "not-json", "未返回后续歌曲"},
+			{"biz-rate-limit", 200, `{"status":0,"errmsg":"too many requests"}`, "频率限制"},
+			{"biz-generic", 200, `{"status":0,"errmsg":"oops"}`, "未返回后续歌曲"},
+			{"nil-data", 200, `{"status":1,"data":null}`, "未返回后续歌曲"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := testService(func(r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Path, "/info") {
+						return response(r, map[string]any{"status": 1, "data": map[string]any{"specialname": "Paged", "songcount": 150}}), nil
+					}
+					if r.URL.Query().Get("page") == "1" {
+						return regressionKugouPage(r, 150, regressionSongs("kugou", 1, 100)), nil
+					}
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header), Request: r}, nil
+				})
+				list, err := s.kugouPages(context.Background(), "12345", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(list.Tracks) != 100 || len(list.Warnings) == 0 || !strings.Contains(list.Warnings[0], tc.wantSub) {
+					t.Fatalf("got tracks=%d warnings=%v want substr=%q", len(list.Tracks), list.Warnings, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("page1-count-invariants", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/info") {
+				return response(r, map[string]any{"status": 0}), nil
+			}
+			return regressionKugouPage(r, 3, regressionSongs("kugou", 1, 3)), nil
+		})
+		list, err := s.kugouPages(context.Background(), "12345", false)
+		if err != nil || list.TotalCount != 3 || len(list.Tracks) != 3 {
+			t.Fatalf("got list=%#v err=%v", list, err)
+		}
+
+		s2 := testService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/info") {
+				return response(r, map[string]any{"status": 0}), nil
+			}
+			return response(r, map[string]any{"status": 1, "data": map[string]any{"info": regressionSongs("kugou", 1, 2)}}), nil
+		})
+		list2, err := s2.kugouPages(context.Background(), "12345", false)
+		if err != nil || len(list2.Warnings) == 0 {
+			t.Fatalf("expected missing total warning, got list=%#v err=%v", list2, err)
+		}
+	})
+
+	t.Run("page2-duplicate-ids-stops", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/info") {
+				return response(r, map[string]any{"status": 1, "data": map[string]any{"specialname": "Dup", "songcount": 150}}), nil
+			}
+			if r.URL.Query().Get("page") == "1" {
+				return regressionKugouPage(r, 150, regressionSongs("kugou", 1, 100)), nil
+			}
+			dups := regressionSongs("kugou", 1, 2)
+			dups[0]["songname"] = "Changed title same hash"
+			return regressionKugouPage(r, 150, dups), nil
+		})
+		list, err := s.kugouPages(context.Background(), "12345", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Tracks) != 100 || len(list.Warnings) == 0 || !strings.Contains(list.Warnings[0], "没有返回新的有效歌曲") {
+			t.Fatalf("got tracks=%d warnings=%v", len(list.Tracks), list.Warnings)
+		}
+	})
 }

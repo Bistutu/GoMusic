@@ -84,12 +84,29 @@ func (h musicHandler) serve(c *gin.Context) {
 	defer cancel()
 	list, err := h.fetcher.Fetch(ctx, input.URL, logic.Options{Detailed: input.Detailed, Format: input.Format, Order: input.Order})
 	if err != nil {
+		// Precedence order for joined errors from multi-endpoint fallbacks:
+		// 1) Invalid link / private playlist (explicit caller/permission errors)
+		// 2) Rate limited / upstream blocked (so a stale fallback ErrNotFound does not mask throttling/blocking)
+		// 3) Not found
+		// 4) Timeout / cancellation / generic bad gateway
+		if errors.Is(err, logic.ErrInvalidLink) {
+			replyError(c, http.StatusBadRequest, strings.TrimPrefix(err.Error(), logic.ErrInvalidLink.Error()+": "))
+			return
+		}
 		if errors.Is(err, logic.ErrPrivatePlaylist) {
 			replyError(c, http.StatusForbidden, "该歌单未公开，请先将歌单设置为公开后重试")
 			return
 		}
-		if errors.Is(err, logic.ErrInvalidLink) {
-			replyError(c, http.StatusBadRequest, strings.TrimPrefix(err.Error(), logic.ErrInvalidLink.Error()+": "))
+		if errors.Is(err, logic.ErrRateLimited) {
+			replyError(c, http.StatusTooManyRequests, "音乐平台请求过于频繁，请稍后重试")
+			return
+		}
+		if errors.Is(err, logic.ErrUpstreamBlocked) {
+			replyError(c, http.StatusBadGateway, "音乐平台暂时限制了本次访问，请稍后重试")
+			return
+		}
+		if errors.Is(err, logic.ErrNotFound) {
+			replyError(c, http.StatusNotFound, "未找到该歌单，请检查链接是否正确或确认歌单未被删除")
 			return
 		}
 		var timeout net.Error
