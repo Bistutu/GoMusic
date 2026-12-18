@@ -33,6 +33,7 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var redisRepo, sqlRepo logic.Repository
+	var resolveCache *cache.Store
 	var usageRepo usage.Repository
 	checks := map[string]handler.HealthCheck{}
 	if cfg.MySQLDSN != "" {
@@ -52,9 +53,15 @@ func run() error {
 		}
 		defer store.Close()
 		redisRepo = store
+		resolveCache = store
 		checks["redis"] = store.Ping
 	}
 	service := logic.NewService(httputil.NewClient(&http.Client{Timeout: cfg.UpstreamTimeout}), redisRepo, sqlRepo, cfg.MaxSongs, cfg.Concurrency)
+	// Attach short-link redirect cache only when Redis is configured (avoid typed-nil interface).
+	if resolveCache != nil {
+		service.ResolveCache = resolveCache
+		service.ResolveCacheTTL = cfg.ResolveCacheTTL
+	}
 	server := &http.Server{Addr: cfg.Addr, Handler: handler.NewRouterWithUsage(service, cfg, checks, usageRepo),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: cfg.RequestTimeout + 5*time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	stopped, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

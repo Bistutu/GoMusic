@@ -3,7 +3,10 @@ package cache
 import (
 	"GoMusic/misc/models"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"github.com/redis/go-redis/v9"
 	"time"
 )
@@ -68,3 +71,38 @@ func (s *Store) Put(ctx context.Context, provider string, tracks []models.Track)
 }
 func (s *Store) Ping(ctx context.Context) error { return s.client.Ping(ctx).Err() }
 func (s *Store) Close() error                   { return s.client.Close() }
+
+// resolveKey returns a fixed-length Redis key for a short-link redirect target.
+func resolveKey(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	return "gomusic:v2:resolve:" + hex.EncodeToString(sum[:])
+}
+
+// GetResolve reads a cached short-link redirect target with a 1s timeout.
+// Missing keys return ("", false, nil); other Redis errors are returned directly.
+func (s *Store) GetResolve(ctx context.Context, rawURL string) (string, bool, error) {
+	if rawURL == "" {
+		return "", false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	value, err := s.client.Get(ctx, resolveKey(rawURL)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
+}
+
+// PutResolve stores a validated short-link redirect target with a 1s timeout.
+// Empty inputs or non-positive TTLs are treated as a no-op.
+func (s *Store) PutResolve(ctx context.Context, rawURL, targetURL string, ttl time.Duration) error {
+	if rawURL == "" || targetURL == "" || ttl <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return s.client.Set(ctx, resolveKey(rawURL), targetURL, ttl).Err()
+}
