@@ -21,6 +21,7 @@ const qqMusicAPIURL = "https://u6.y.qq.com/cgi-bin/musics.fcg?sign=%s&_=%d"
 const qqMusicLegacyAPIURL = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=%s&format=json&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq&needNewCode=0"
 
 func (s *Service) qqMusic(ctx context.Context, link musicurl.Link) (*models.SongList, error) {
+	// Step 1: Resolve short share links and validate numeric playlist ID.
 	link, err := s.resolve(ctx, link)
 	if err != nil {
 		return nil, err
@@ -29,6 +30,7 @@ func (s *Service) qqMusic(ctx context.Context, link musicurl.Link) (*models.Song
 	if err != nil || id <= 0 {
 		return nil, fmt.Errorf("%w: 歌单 ID 无效", ErrInvalidLink)
 	}
+	// Step 2: Query the primary signed endpoint with pagination.
 	primary, primaryErr := s.qqPages(ctx, id, s.qqPage)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -36,8 +38,13 @@ func (s *Service) qqMusic(ctx context.Context, link musicurl.Link) (*models.Song
 	if primaryErr == nil && (qqPlaylistComplete(primary) || len(primary.Tracks) >= s.MaxSongs) {
 		return primary, nil
 	}
+	// Only short-circuit permanent errors when primary yielded no tracks, so any
+	// partial result fetched before a later-page failure is still preserved.
+	if isEmptyQQPlaylist(primary) && IsPermanentPlaylistError(primaryErr) {
+		return nil, fmt.Errorf("QQ 音乐歌单暂时不可访问，请确认歌单已公开: %w", primaryErr)
+	}
 
-	// 主接口失败或不完整时，依次尝试所有备用接口，保留数据最完整的结果。
+	// Step 3: Fall back across public read-only endpoints and keep the best result.
 	best := primary
 	failures := make([]error, 0, 5)
 	if primaryErr != nil {
@@ -68,6 +75,7 @@ func (s *Service) qqMusic(ctx context.Context, link musicurl.Link) (*models.Song
 			return best, nil
 		}
 	}
+	// Step 4: Return the best partial playlist with a warning, or joined failures.
 	if best != nil && len(best.Tracks) > 0 {
 		if len(best.Warnings) == 0 {
 			best.Warnings = append(best.Warnings, "QQ 音乐未返回完整歌单，请检查公开权限或稍后重试")
@@ -86,6 +94,7 @@ func (s *Service) qqPages(ctx context.Context, id int, fetchPage func(context.Co
 	seenPages := map[string]bool{}
 	seenTracks := map[string]bool{}
 	for begin := 0; begin < s.MaxSongs; {
+		// Step 1: Bound the next page size by remaining total and MaxSongs.
 		count := maxSongsPerPage
 		if list != nil && count > list.TotalCount-begin {
 			count = list.TotalCount - begin
@@ -96,6 +105,7 @@ func (s *Service) qqPages(ctx context.Context, id int, fetchPage func(context.Co
 		if count <= 0 {
 			break
 		}
+		// Step 2: Fetch page and initialize playlist metadata on the first response.
 		page, err := fetchPage(ctx, id, begin, count)
 		if err != nil {
 			return list, err
@@ -111,12 +121,13 @@ func (s *Service) qqPages(ctx context.Context, id int, fetchPage func(context.Co
 			}
 			break
 		}
-		// Detect upstream endpoints ignoring song_begin rather than duplicating page one.
+		// Step 3: Detect upstream endpoints ignoring song_begin rather than duplicating page one.
 		fingerprint, _ := json.Marshal(data.Songlist)
 		if seenPages[string(fingerprint)] {
 			return list, fmt.Errorf("QQ 音乐返回重复分页")
 		}
 		seenPages[string(fingerprint)] = true
+		// Step 4: Append distinct tracks (falling back to songmid when numeric ID is absent).
 		before := len(list.Tracks)
 		for _, song := range data.Songlist {
 			track := models.Track{ID: song.ID.String(), Title: song.Name, Artists: []string{}}
@@ -145,6 +156,10 @@ func (s *Service) qqPages(ctx context.Context, id int, fetchPage func(context.Co
 }
 
 func (s *Service) qqPage(ctx context.Context, id, begin, count int) (*models.QQMusicResp, error) {
+	const host = "u6.y.qq.com"
+	if err := qqBreaker.check(host); err != nil {
+		return nil, fmt.Errorf("QQ 音乐分页请求失败: %w", err)
+	}
 	var last error
 	for _, platform := range []string{"-1", "android", "iphone", "h5", "wxfshare", "iphone_wx", "windows"} {
 		if ctx.Err() != nil {
@@ -154,13 +169,20 @@ func (s *Service) qqPage(ctx context.Context, id, begin, count int) (*models.QQM
 		address := fmt.Sprintf(qqMusicAPIURL, utils.Encrypt(payload), time.Now().UnixMilli())
 		body, _, err := s.HTTP.Do(ctx, http.MethodPost, address, strings.NewReader(payload), map[string]string{"Content-Type": "application/json", "Referer": "https://y.qq.com/"})
 		if err != nil {
+			classified := ClassifyUpstreamError(err)
+			qqBreaker.recordFailure(host, classified)
 			// Other platform parameters still use the same host. Leave time
 			// for the alternate endpoints on transport/HTTP failures.
-			return nil, fmt.Errorf("QQ 音乐分页请求失败: %w", err)
+			return nil, fmt.Errorf("QQ 音乐分页请求失败: %w", classified)
 		}
 		page, err := decodeQQMusicPage(body)
 		if err == nil {
+			qqBreaker.recordSuccess(host)
 			return page, nil
+		}
+		if IsPermanentPlaylistError(err) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUpstreamBlocked) {
+			qqBreaker.recordFailure(host, err)
+			return nil, fmt.Errorf("QQ 音乐分页请求失败: %w", err)
 		}
 		last = err
 	}
@@ -173,7 +195,15 @@ func decodeQQMusicPage(body []byte) (*models.QQMusicResp, error) {
 		return nil, err
 	}
 	if page.Code != 0 || page.Req0 == nil || page.Req0.Code != 0 || page.Req0.Data == nil {
-		return nil, fmt.Errorf("QQ 音乐拒绝歌单访问 (code=%d)", page.Code)
+		code := page.Code
+		subcode := 0
+		if page.Req0 != nil {
+			subcode = page.Req0.Code
+		}
+		if err := classifyQQBusinessError(code, subcode, ""); err != nil {
+			return nil, fmt.Errorf("QQ 音乐拒绝歌单访问 (code=%d, subcode=%d): %w", code, subcode, err)
+		}
+		return nil, fmt.Errorf("QQ 音乐拒绝歌单访问 (code=%d)", code)
 	}
 	data := page.Req0.Data
 	if strings.TrimSpace(data.Dirinfo.Title) == "" && len(data.Songlist) == 0 {
@@ -183,11 +213,23 @@ func decodeQQMusicPage(body []byte) (*models.QQMusicResp, error) {
 }
 
 func (s *Service) qqLegacy(ctx context.Context, id string) (*models.SongList, error) {
-	body, _, err := s.HTTP.Do(ctx, http.MethodGet, fmt.Sprintf(qqMusicLegacyAPIURL, id), nil, map[string]string{"Referer": "https://y.qq.com/"})
-	if err != nil {
+	const host = "c.y.qq.com"
+	if err := qqBreaker.check(host); err != nil {
 		return nil, err
 	}
-	return decodeLegacyPlaylist(bytes.NewReader(body))
+	body, _, err := s.HTTP.Do(ctx, http.MethodGet, fmt.Sprintf(qqMusicLegacyAPIURL, id), nil, map[string]string{"Referer": "https://y.qq.com/"})
+	if err != nil {
+		classified := ClassifyUpstreamError(err)
+		qqBreaker.recordFailure(host, classified)
+		return nil, classified
+	}
+	list, err := decodeLegacyPlaylist(bytes.NewReader(body))
+	if err != nil {
+		qqBreaker.recordFailure(host, err)
+		return nil, err
+	}
+	qqBreaker.recordSuccess(host)
+	return list, nil
 }
 
 func decodeLegacyPlaylist(body io.Reader) (*models.SongList, error) {
@@ -196,6 +238,9 @@ func decodeLegacyPlaylist(body io.Reader) (*models.SongList, error) {
 		return nil, err
 	}
 	if response.Code != 0 || response.Subcode != 0 {
+		if err := classifyQQBusinessError(response.Code, response.Subcode, response.Message); err != nil {
+			return nil, fmt.Errorf("旧版接口业务错误(code:%d, subcode:%d): %s: %w", response.Code, response.Subcode, response.Message, err)
+		}
 		return nil, fmt.Errorf("旧版接口业务错误(code:%d, subcode:%d): %s", response.Code, response.Subcode, response.Message)
 	}
 	cdlist := response.Cdlist

@@ -2,7 +2,9 @@ package logic
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -107,4 +109,52 @@ func TestKugouSharePreviewAndPublicFullListMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKugouShareErrorClassificationAndDedupe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"http-403", http.StatusForbidden, "blocked", ErrUpstreamBlocked},
+		{"http-429", http.StatusTooManyRequests, "limit", ErrRateLimited},
+		{"http-404", http.StatusNotFound, "missing", ErrNotFound},
+		{"challenge-html", 200, "<html><body>安全验证 captcha</body></html>", ErrUpstreamBlocked},
+		{"empty-share", 200, "<html><body><script>var other = 1</script><script>window.$output 123</script><script>window.$output = {bad}</script></body></html>", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header), Request: r}, nil
+			})
+			_, err := s.kugouShare(context.Background(), "gcid_3zbivkavz4z072")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("got err=%v want=%v", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("deduplicates-preview-tracks", func(t *testing.T) {
+		s := testService(func(r *http.Request) (*http.Response, error) {
+			songs := regressionSongs("kugou", 1, 2)
+			songs[1]["hash"] = songs[0]["hash"]
+			return regressionHTML(r, "window.$output", map[string]any{
+				"info": map[string]any{
+					"listinfo": map[string]any{"name": "Deduped", "count": 1, "specialid": 0},
+					"songs":    songs,
+				},
+			}), nil
+		})
+		list, err := s.kugouShare(context.Background(), "gcid_3zbivkavz4z072")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Tracks) != 1 {
+			t.Fatalf("expected 1 distinct track, got %d", len(list.Tracks))
+		}
+	})
 }

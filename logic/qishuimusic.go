@@ -17,11 +17,13 @@ import (
 )
 
 func (s *Service) qishui(ctx context.Context, link musicurl.Link) (*models.SongList, error) {
+	// Step 1: Resolve short share links to obtain the playlist ID.
 	var err error
 	link, err = s.resolve(ctx, link)
 	if err != nil {
 		return nil, err
 	}
+	// Step 2: Fetch full playlist pages via the JSON API endpoints.
 	var apiList *models.SongList
 	var apiErr error
 	if link.ID != "" {
@@ -33,19 +35,27 @@ func (s *Service) qishui(ctx context.Context, link musicurl.Link) (*models.SongL
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	// Step 3: Fall back to the public share HTML page when the API fails or is incomplete.
 	shareURL := "https://music.douyin.com/qishui/share/playlist?playlist_id=" + url.QueryEscape(link.ID)
 	html, _, pageErr := s.HTTP.Do(ctx, http.MethodGet, shareURL, nil, nil)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	preview, previewErr := parseQishui(bytes.NewReader(html))
-	if pageErr == nil && previewErr == nil {
-		best := preferPlaylist(apiList, preview)
-		if len(best.Tracks) < best.TotalCount {
-			best.Warnings = append(best.Warnings, "汽水音乐分页未完成，请稍后重试")
+	var preview *models.SongList
+	var previewErr error
+	if pageErr != nil {
+		pageErr = ClassifyUpstreamError(pageErr)
+	} else {
+		preview, previewErr = parseQishui(bytes.NewReader(html))
+		if previewErr == nil {
+			best := preferPlaylist(apiList, preview)
+			if len(best.Tracks) < best.TotalCount {
+				best.Warnings = append(best.Warnings, "汽水音乐分页未完成，请稍后重试")
+			}
+			return best, nil
 		}
-		return best, nil
 	}
+	// Step 4: Return any partial API result with a warning, or join upstream errors.
 	if apiList != nil {
 		apiList.Warnings = append(apiList.Warnings, "汽水音乐分页未完成，请稍后重试")
 		return apiList, nil
@@ -102,18 +112,88 @@ type qishuiAPIPage struct {
 		Title string `json:"title"`
 		Count *int   `json:"count_tracks"`
 	} `json:"playlist"`
-	Medias  []qishuiMedia   `json:"media_resources"`
-	Cursor  json.RawMessage `json:"next_cursor"`
-	HasMore bool            `json:"has_more"`
-	Status  int             `json:"status_code"`
-	Tracks  []models.Track  `json:"-"`
+	Medias    []qishuiMedia   `json:"media_resources"`
+	Cursor    json.RawMessage `json:"next_cursor"`
+	HasMore   bool            `json:"has_more"`
+	Status    int             `json:"status_code"`
+	StatusMsg string          `json:"status_msg"`
+	Message   string          `json:"message"`
+	Tracks    []models.Track  `json:"-"`
+}
+
+func looksLikeQishuiHTML(body []byte) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype") ||
+		strings.HasPrefix(trimmed, "<html") ||
+		strings.HasPrefix(trimmed, "<script") ||
+		strings.HasPrefix(trimmed, "<body")
+}
+
+func classifyQishuiBusinessError(statusCode int, message string) error {
+	if err := classifyBusinessMessage(message); err != nil {
+		return err
+	}
+	switch statusCode {
+	case 404, 410:
+		return ErrNotFound
+	case 429:
+		return ErrRateLimited
+	case 403:
+		return ErrUpstreamBlocked
+	default:
+		return nil
+	}
+}
+
+func decodeQishuiAPIPage(endpoint string, body []byte, knownTotal, remaining int) (*qishuiAPIPage, error) {
+	if !json.Valid(body) {
+		if looksLikeQishuiHTML(body) {
+			return nil, fmt.Errorf("%w: %s 返回反爬或 HTML 页面", ErrUpstreamBlocked, endpoint)
+		}
+		return nil, fmt.Errorf("%s 返回无效的歌单响应", endpoint)
+	}
+	var page qishuiAPIPage
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("%s 返回无效的歌单响应: %w", endpoint, err)
+	}
+	if page.Status != 0 {
+		msg := strings.TrimSpace(page.StatusMsg)
+		if msg == "" {
+			msg = strings.TrimSpace(page.Message)
+		}
+		if sentinel := classifyQishuiBusinessError(page.Status, msg); sentinel != nil {
+			return nil, fmt.Errorf("%s 返回业务错误 (status_code=%d): %w", endpoint, page.Status, sentinel)
+		}
+		return nil, fmt.Errorf("%s 返回业务错误 (status_code=%d): %s", endpoint, page.Status, msg)
+	}
+	if page.Playlist == nil || strings.TrimSpace(page.Playlist.Title) == "" {
+		return nil, fmt.Errorf("%s 没有返回公开歌单信息", endpoint)
+	}
+	if page.Playlist.Count != nil && *page.Playlist.Count < 0 {
+		return nil, fmt.Errorf("%s 返回无效的歌单总数", endpoint)
+	}
+	for _, media := range page.Medias {
+		if track := media.track(); track.Title != "" {
+			page.Tracks = append(page.Tracks, track)
+		}
+	}
+	if page.Playlist.Count != nil {
+		knownTotal = max(knownTotal, *page.Playlist.Count)
+	}
+	knownEmpty := page.Playlist.Count != nil && *page.Playlist.Count == 0 && knownTotal == 0 && remaining == 0
+	if len(page.Tracks) == 0 && (!knownEmpty || page.HasMore) {
+		return nil, fmt.Errorf("%s 未返回可读取的歌曲", endpoint)
+	}
+	if knownTotal >= 0 {
+		page.Playlist.Count = &knownTotal
+	}
+	return &page, nil
 }
 
 // Subsequent pages start with the last successful host to avoid repeating
 // a slow or failed request for every cursor.
 func (s *Service) qishuiPage(ctx context.Context, payload []byte, preferredHost, remaining int) (*qishuiAPIPage, int, error) {
 	failures := make([]error, 0, len(qishuiAPIEndpoints))
-	knownTotal := -1
 	for attempt := range len(qishuiAPIEndpoints) {
 		if err := ctx.Err(); err != nil {
 			return nil, preferredHost, err
@@ -123,39 +203,15 @@ func (s *Service) qishuiPage(ctx context.Context, payload []byte, preferredHost,
 		body, _, err := s.HTTP.Do(ctx, http.MethodPost, endpoint, bytes.NewReader(payload),
 			map[string]string{"Content-Type": "application/json", "User-Agent": "Luna/19.1.0 Android"})
 		if err != nil {
+			failures = append(failures, fmt.Errorf("%s 请求失败: %w", endpoint, ClassifyUpstreamError(err)))
+			continue
+		}
+		page, err := decodeQishuiAPIPage(endpoint, body, -1, remaining)
+		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
-		var page qishuiAPIPage
-		if err := json.Unmarshal(body, &page); err != nil {
-			failures = append(failures, fmt.Errorf("%s 返回无效的歌单响应: %w", endpoint, err))
-			continue
-		}
-		if page.Status != 0 || page.Playlist == nil || strings.TrimSpace(page.Playlist.Title) == "" {
-			failures = append(failures, fmt.Errorf("%s 没有返回公开歌单信息", endpoint))
-			continue
-		}
-		if page.Playlist.Count != nil && *page.Playlist.Count < 0 {
-			failures = append(failures, fmt.Errorf("%s 返回无效的歌单总数", endpoint))
-			continue
-		}
-		for _, media := range page.Medias {
-			if track := media.track(); track.Title != "" {
-				page.Tracks = append(page.Tracks, track)
-			}
-		}
-		if page.Playlist.Count != nil {
-			knownTotal = max(knownTotal, *page.Playlist.Count)
-		}
-		knownEmpty := page.Playlist.Count != nil && *page.Playlist.Count == 0 && knownTotal == 0 && remaining == 0
-		if len(page.Tracks) == 0 && (!knownEmpty || page.HasMore) {
-			failures = append(failures, fmt.Errorf("%s 未返回可读取的歌曲", endpoint))
-			continue
-		}
-		if knownTotal >= 0 {
-			page.Playlist.Count = &knownTotal
-		}
-		return &page, index, nil
+		return page, index, nil
 	}
 	return nil, preferredHost, errors.Join(failures...)
 }
@@ -168,12 +224,14 @@ func (s *Service) qishuiPages(ctx context.Context, id string) (*models.SongList,
 	host, remaining := 0, 0
 	totalKnown := false
 	for len(seen) < 100 && !seen[cursor] {
+		// Step 1: Request the current cursor, rotating hosts on HTTP or fake-200 errors.
 		seen[cursor] = true
 		payload, _ := json.Marshal(map[string]any{"playlist_id": id, "cursor": cursor, "count": 200})
 		page, usedHost, err := s.qishuiPage(ctx, payload, host, remaining)
 		if err != nil {
 			return list, err
 		}
+		// Step 2: Pin the healthy host and update playlist metadata/total.
 		host = usedHost
 		if list == nil {
 			list = &models.SongList{Name: page.Playlist.Title}
@@ -182,6 +240,7 @@ func (s *Service) qishuiPages(ctx context.Context, id string) (*models.SongList,
 			totalKnown = true
 			list.TotalCount = max(list.TotalCount, *page.Playlist.Count)
 		}
+		// Step 3: Append distinct tracks and abort if a non-empty page adds nothing new.
 		before := len(list.Tracks)
 		for _, track := range page.Tracks {
 			appendDistinctTrack(list, track, seenTracks)
@@ -189,6 +248,7 @@ func (s *Service) qishuiPages(ctx context.Context, id string) (*models.SongList,
 		if len(page.Tracks) > 0 && len(list.Tracks) == before {
 			return list, fmt.Errorf("汽水音乐分页没有返回新的歌曲")
 		}
+		// Step 4: Stop on MaxSongs/completion, or advance to the next unseen cursor.
 		if len(list.Tracks) >= s.MaxSongs && page.HasMore && list.TotalCount <= len(list.Tracks) {
 			list.Warnings = append(list.Warnings, fmt.Sprintf("达到本次导出上限 %d 首，汽水音乐仍有后续页", s.MaxSongs))
 		}

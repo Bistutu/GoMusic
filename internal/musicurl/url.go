@@ -20,23 +20,26 @@ const (
 	Bodian   = "bodian"
 )
 
-var links = regexp.MustCompile(`(?i)https?://[^\s<>"'\x{3000}\x{200b}，。；！、（）【】《》〉,;!()\]]+`)
+// trailingPunct lists trailing CJK and ASCII punctuation stripped from share-text links.
+const trailingPunct = "，。；！、：？）】》」』”’〉,;!)"
+
+var links = regexp.MustCompile(`(?i)https?://[^\s<>"'\x{3000}\x{200b}（【《「『“‘` + regexp.QuoteMeta(trailingPunct) + `(\]]+`)
 var htmlQuerySeparators = regexp.MustCompile(`(?i)&(?:amp|#0*38|#x0*26);`)
 var jsonEscapedSlashes = regexp.MustCompile(`\\/`)
 var jsonEscapedAmpersands = regexp.MustCompile(`(?i)\\u0026`)
-var protocolRelativeLinks = regexp.MustCompile(`(?i)(^|[^a-z0-9@./:-])(//[a-z0-9-]+(\.[a-z0-9-]+)+/[^\s<>"'，。；！、）】》〉,;!)]+)`)
-var bareLinks = regexp.MustCompile(`(?i)(^|[^a-z0-9@./-])([a-z0-9-]+(\.[a-z0-9-]+)+/[^\s<>"'，。；！、）】》〉,;!)]+)`)
+var protocolRelativeLinks = regexp.MustCompile(`(?i)(^|[^a-z0-9@./:-])(//[a-z0-9-]+(\.[a-z0-9-]+)+/[^\s<>"'` + regexp.QuoteMeta(trailingPunct) + `]+)`)
+var bareLinks = regexp.MustCompile(`(?i)(^|[^a-z0-9@./-])([a-z0-9-]+(\.[a-z0-9-]+)+/[^\s<>"'` + regexp.QuoteMeta(trailingPunct) + `]+)`)
 var digits = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var playlistPath = regexp.MustCompile(`(?:^|/)playlist/([0-9]+)(?:/|$)`)
 var albumPath = regexp.MustCompile(`(?:^|/)album/([0-9]+)(?:/|$)`)
 var netEaseSongPath = regexp.MustCompile(`^/(?:m/)?song/?$`)
+var qqPlaysquarePath = regexp.MustCompile(`^/(?:n/(?:ryqq(?:_v2)?|yqq)/)?playsquare/([0-9]+)(?:\.html$|(?:/|$))`)
 var qqAlbumPath = regexp.MustCompile(`^/n/ryqq(?:_v2)?/albumDetail/([A-Za-z0-9]{14})(?:/|$)`)
 var qqSongPath = regexp.MustCompile(`^/n/ryqq/songDetail/([A-Za-z0-9]{14})(?:/|$)`)
 var qqLegacySongPath = regexp.MustCompile(`^/n/yqq/song/([A-Za-z0-9]{14})\.html$`)
 var qishuiShortSharePath = regexp.MustCompile(`^/s/[A-Za-z0-9_-]{4,128}/?$`)
 var qishuiPlaylistSharePath = regexp.MustCompile(`^/qishui/share/playlist/?$`)
 var qishuiPlaylistDetailPath = regexp.MustCompile(`^/luna/playlist/detail/?$`)
-var qqMID = regexp.MustCompile(`^[A-Za-z0-9]{14}$`)
 var kuwoPlaylistPath = regexp.MustCompile(`^/playlist_detail/([0-9]+)(?:/|$)`)
 var kuwoMobilePlaylistPath = regexp.MustCompile(`^/newh5app/playlist_detail/([0-9]+)(?:/|$)`)
 var kuwoLegacyPlaylistIndexPath = regexp.MustCompile(`^/playlist/index/?$`)
@@ -59,6 +62,9 @@ var bodianSourceID = regexp.MustCompile(`^[0-9]{1,3}$`)
 var kugouSpecial = regexp.MustCompile(`/special/single/([0-9]+)`)
 var kugouGcid = regexp.MustCompile(`/songlist/(gcid_[A-Za-z0-9]+)`)
 var kugouCollection = regexp.MustCompile(`^collection_[0-9]+_[0-9]+_[0-9]+_[0-9]+$`)
+// kugouSrcCID matches the raw alphanumeric suffix expected in src_cid (10-24 chars).
+// Pre-prefixed "gcid_" values are rejected because "_" is excluded and "gcid_" is added by Parse.
+var kugouSrcCID = regexp.MustCompile(`^[A-Za-z0-9]{10,24}$`)
 var kugouCode = regexp.MustCompile(`(?i)^(?:(?:酷狗码|kugou\s+code)\s*[:：]?\s*)?([0-9]{1,20})$`)
 
 var hosts = map[string]string{
@@ -66,7 +72,7 @@ var hosts = map[string]string{
 	"y.qq.com": QQ, "i.y.qq.com": QQ, "i2.y.qq.com": QQ, "c6.y.qq.com": QQ, "c.y.qq.com": QQ, "u.y.qq.com": QQ, "u6.y.qq.com": QQ,
 	"qishui.douyin.com": Qishui, "music.douyin.com": Qishui, "beta-luna.douyin.com": Qishui,
 	"api.qishui.com": Qishui, "api5-lf.qishui.com": Qishui,
-	"kugou.com": Kugou, "www.kugou.com": Kugou, "m.kugou.com": Kugou, "t.kugou.com": Kugou, "t1.kugou.com": Kugou, "activity.kugou.com": Kugou, "mobilecdn.kugou.com": Kugou, "mobiles.kugou.com": Kugou, "pubsongscdn.kugou.com": Kugou,
+	"kugou.com": Kugou, "www.kugou.com": Kugou, "m.kugou.com": Kugou, "m2.kugou.com": Kugou, "m3ws.kugou.com": Kugou, "t.kugou.com": Kugou, "t1.kugou.com": Kugou, "activity.kugou.com": Kugou, "mobilecdn.kugou.com": Kugou, "mobiles.kugou.com": Kugou, "pubsongscdn.kugou.com": Kugou,
 	"kuwo.cn": Kuwo, "www.kuwo.cn": Kuwo, "m.kuwo.cn": Kuwo, "t.kuwo.cn": Kuwo, "nplserver.kuwo.cn": Kuwo, "kbangserver.kuwo.cn": Kuwo,
 	"music.migu.cn": Migu, "app.c.nf.migu.cn": Migu,
 	"music.91q.com": Qianqian,
@@ -136,11 +142,23 @@ func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+func matchQQSongMID(path string) string {
+	if match := qqSongPath.FindStringSubmatch(path); len(match) > 1 {
+		return match[1]
+	}
+	if match := qqLegacySongPath.FindStringSubmatch(path); len(match) > 1 {
+		return match[1]
+	}
+	return ""
+}
+
 func parseLinkInput(input string) (Link, error) {
+	// Step 1: Normalize JSON-escaped slashes/ampersands and HTML query separators.
 	input = jsonEscapedSlashes.ReplaceAllString(input, "/")
 	input = jsonEscapedAmpersands.ReplaceAllString(input, "&")
 	input = htmlQuerySeparators.ReplaceAllString(input, "&")
 	var routeErr error
+	// Step 2: Collect full, protocol-relative, and bare link candidates in source order.
 	type candidateURL struct {
 		start int
 		value string
@@ -159,8 +177,9 @@ func parseLinkInput(input string) (Link, error) {
 		return candidates[i].start < candidates[j].start
 	})
 	for _, found := range candidates {
+		// Step 3: Trim trailing punctuation, validate host/scheme/port/userinfo, and unwrap hash routes.
 		candidate := found.value
-		candidate = strings.TrimRight(candidate, "，。；！、）】》〉,;!)\u200b")
+		candidate = strings.TrimRight(candidate, trailingPunct+"\u200b")
 		u, err := url.Parse(candidate)
 		if err != nil {
 			continue
@@ -181,25 +200,21 @@ func parseLinkInput(input string) (Link, error) {
 		if match := playlistPath.FindStringSubmatch(path); len(match) > 1 {
 			link.ID = match[1]
 		}
+		// Step 4: Extract provider-specific IDs and enforce allowed playlist routes.
 		if provider == QQ {
-			if match := qqAlbumPath.FindStringSubmatch(path); len(match) > 1 {
+			if match := qqPlaysquarePath.FindStringSubmatch(path); len(match) > 1 {
+				link.ID = match[1]
+			} else if match := qqAlbumPath.FindStringSubmatch(path); len(match) > 1 {
 				link.Kind = "album"
 				link.ID = match[1]
-			} else if match := qqSongPath.FindStringSubmatch(path); len(match) > 1 {
+			} else if mid := matchQQSongMID(path); mid != "" {
 				if strings.ToLower(u.Hostname()) != "y.qq.com" {
 					routeErr = errors.New("请使用 QQ 音乐的公开歌单分享链接")
 					continue
 				}
 				link.Kind = "track"
-				link.ID = match[1]
-			} else if match := qqLegacySongPath.FindStringSubmatch(path); len(match) > 1 {
-				if strings.ToLower(u.Hostname()) != "y.qq.com" {
-					routeErr = errors.New("请使用 QQ 音乐的公开歌单分享链接")
-					continue
-				}
-				link.Kind = "track"
-				link.ID = match[1]
-			} else if strings.HasPrefix(path, "/n/ryqq/songDetail/") || strings.HasPrefix(path, "/n/yqq/song/") {
+				link.ID = mid
+			} else if strings.HasPrefix(path, "/n/ryqq/songDetail/") || strings.HasPrefix(path, "/n/yqq/song/") || strings.Contains(path, "/playsquare/") {
 				routeErr = errors.New("请使用 QQ 音乐的公开歌单分享链接")
 				continue
 			}
@@ -241,6 +256,11 @@ func parseLinkInput(input string) (Link, error) {
 				}
 				if link.ID == "" {
 					link.ID = query.Get("pid")
+				}
+			} else if provider == QQ {
+				link.ID = query.Get("id")
+				if link.ID == "" {
+					link.ID = query.Get("disstid")
 				}
 			} else {
 				link.ID = query.Get("id")
@@ -315,9 +335,6 @@ func parseLinkInput(input string) (Link, error) {
 				link.Kind = "album"
 				link.ID = match[1]
 			}
-			if link.ID == "" {
-				link.ID = query.Get("playlistId")
-			}
 			routeOK := miguPlaylistPath.MatchString(path) || miguAlbumPath.MatchString(path) || miguV5RootPath.MatchString(path) || (miguHashPlaylistPath.MatchString(path) && miguV5RootPath.MatchString(u.Path))
 			if link.ID == "" || !routeOK || !digits.MatchString(link.ID) {
 				routeErr = errors.New("请使用咪咕音乐的公开歌单分享链接")
@@ -373,7 +390,7 @@ func parseLinkInput(input string) (Link, error) {
 				link.Kind = "special"
 				link.ID = query.Get("specialid")
 			}
-			if link.ID == "" && regexp.MustCompile(`^[A-Za-z0-9]{10,24}$`).MatchString(query.Get("src_cid")) {
+			if link.ID == "" && kugouSrcCID.MatchString(query.Get("src_cid")) {
 				link.Kind = "gcid"
 				link.ID = "gcid_" + query.Get("src_cid")
 			}
@@ -384,7 +401,7 @@ func parseLinkInput(input string) (Link, error) {
 			routeErr = errors.New("请使用网易云音乐的公开歌单分享链接")
 			continue
 		}
-		if link.ID != "" && provider == QQ && !(playlistPath.MatchString(path) || strings.HasSuffix(path, "/taoge.html") || strings.HasSuffix(path, "/playlist.html")) {
+		if link.ID != "" && provider == QQ && !(playlistPath.MatchString(path) || qqPlaysquarePath.MatchString(path) || strings.HasSuffix(path, "/taoge.html") || strings.HasSuffix(path, "/playlist.html")) {
 			routeErr = errors.New("请使用 QQ 音乐的公开歌单分享链接")
 			continue
 		}
@@ -392,13 +409,13 @@ func parseLinkInput(input string) (Link, error) {
 			routeErr = errors.New("GoMusic 当前仅支持获取公开歌单")
 			continue
 		}
-		validQQResourceID := provider == QQ && (link.Kind == "album" || link.Kind == "track") && qqMID.MatchString(link.ID)
-		if link.ID != "" && !digits.MatchString(link.ID) && !validQQResourceID {
+		if link.ID != "" && !digits.MatchString(link.ID) {
 			routeErr = errors.New("歌单 ID 无效")
 			continue
 		}
 		return link, nil
 	}
+	// Step 5: Fall back to numeric Kugou share code or the most specific route error.
 	if match := kugouCode.FindStringSubmatch(strings.TrimSpace(input)); len(match) > 1 {
 		return Link{Provider: Kugou, Kind: "code", ID: match[1]}, nil
 	}
