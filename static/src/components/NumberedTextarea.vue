@@ -21,13 +21,20 @@ const digits = computed(() =>
   Math.max(2, String(props.start + lines.value.length - 1).length),
 );
 let observer: ResizeObserver | undefined;
-let frame = 0;
+let layoutFrame = 0;
+let scrollFrame = 0;
 
-function syncScroll() {
+function applyScroll() {
+  scrollFrame = 0;
   if (area.value && mirror.value)
-    mirror.value.style.transform = `translateY(${-area.value.scrollTop}px)`;
+    mirror.value.style.transform = `translate3d(0, ${-area.value.scrollTop}px, 0)`;
+}
+function syncScroll() {
+  if (scrollFrame) return;
+  scrollFrame = requestAnimationFrame(applyScroll);
 }
 function syncLayout() {
+  layoutFrame = 0;
   if (!area.value || !mirror.value) return;
   const element = area.value;
   const style = getComputedStyle(element);
@@ -38,25 +45,28 @@ function syncLayout() {
     parseFloat(style.marginLeft) -
     (element.offsetWidth - element.clientWidth)
   }px`;
-  syncScroll();
+  applyScroll();
 }
 function queueLayout() {
-  cancelAnimationFrame(frame);
-  frame = requestAnimationFrame(syncLayout);
+  if (layoutFrame) cancelAnimationFrame(layoutFrame);
+  layoutFrame = requestAnimationFrame(syncLayout);
 }
 watch([text, () => props.start, () => props.disabled], queueLayout, {
   flush: "post",
 });
 onMounted(() => {
-  observer = new ResizeObserver(queueLayout);
-  if (area.value) observer.observe(area.value);
-  window.addEventListener("resize", queueLayout);
+  if (typeof ResizeObserver !== "undefined") {
+    observer = new ResizeObserver(queueLayout);
+    if (area.value) observer.observe(area.value);
+  }
+  window.addEventListener("resize", queueLayout, { passive: true });
   queueLayout();
 });
 onBeforeUnmount(() => {
   observer?.disconnect();
   window.removeEventListener("resize", queueLayout);
-  cancelAnimationFrame(frame);
+  if (layoutFrame) cancelAnimationFrame(layoutFrame);
+  if (scrollFrame) cancelAnimationFrame(scrollFrame);
 });
 </script>
 <template>
@@ -84,7 +94,7 @@ onBeforeUnmount(() => {
       :placeholder="placeholder"
       :disabled="disabled"
       spellcheck="false"
-      @scroll="syncScroll"
+      @scroll.passive="syncScroll"
     />
   </div>
 </template>

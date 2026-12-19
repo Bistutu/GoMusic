@@ -26,7 +26,12 @@ test("keeps the page usable on desktop and mobile", async ({
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("音乐迁移");
-  await expect(page.getByText("从", { exact: true })).toBeVisible();
+  const viewportWidth = page.viewportSize()?.width ?? 1440;
+  if (viewportWidth > 600) {
+    await expect(page.getByText("从", { exact: true })).toBeVisible();
+  } else {
+    await expect(page.getByText("从", { exact: true })).toBeHidden();
+  }
   const sources = page.getByRole("list", { name: "歌单来源" });
   await expect(sources).toBeInViewport({ ratio: 1 });
   await expect(sources.locator(".source-name")).toHaveText([
@@ -40,13 +45,15 @@ test("keeps the page usable on desktop and mobile", async ({
     "千千音乐",
   ]);
   const sourceBounds = (await sources.boundingBox())!;
-  const destinations = page.getByText(
-    "迁移至 Apple Music / YouTube Music / Spotify",
-    {
-      exact: true,
-    },
-  );
-  const input = page.getByLabel("公开歌单链接或酷狗码");
+  const destinations = page.getByRole("list", {
+    name: "迁移至 Apple Music / YouTube Music / Spotify",
+  });
+  await expect(destinations.locator(".source-name")).toHaveText([
+    "Apple Music",
+    "YouTube Music",
+    "Spotify",
+  ]);
+  const input = page.getByLabel("歌单链接");
   expect(sourceBounds.y + sourceBounds.height).toBeLessThan(
     (await destinations.boundingBox())!.y,
   );
@@ -59,9 +66,7 @@ test("keeps the page usable on desktop and mobile", async ({
   await expect(
     page.getByRole("button", { name: "复制结果", exact: true }),
   ).toBeDisabled();
-  await expect(
-    page.getByRole("checkbox", { name: "保留原始歌名" }),
-  ).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "原始歌名" })).toBeVisible();
   await expect(
     page.getByRole("radio", { name: "歌手 - 歌名", exact: true }),
   ).toBeVisible();
@@ -85,8 +90,8 @@ test("keeps the page usable on desktop and mobile", async ({
   await page.setViewportSize({ width: 520, height: 844 });
   const rowCounts = await sources.evaluate((list) => {
     const rows = new Map<number, number>();
-    for (const item of list.children) {
-      const top = item.getBoundingClientRect().top;
+    for (const item of list.querySelectorAll(".source-name")) {
+      const top = Math.round(item.getBoundingClientRect().top);
       rows.set(top, (rows.get(top) ?? 0) + 1);
     }
     return [...rows.values()].sort();
@@ -98,14 +103,12 @@ test("keeps the page usable on desktop and mobile", async ({
 test("validates links and shows useful network errors", async ({ page }) => {
   await page.goto("/");
   await page
-    .getByLabel("公开歌单链接或酷狗码")
+    .getByLabel("歌单链接")
     .fill("https://y.qq.com.evil.test/playlist/1");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("支持平台");
   await page.route("**/api/v1/songlists", (route) => route.abort("failed"));
-  await page
-    .getByLabel("公开歌单链接或酷狗码")
-    .fill("https://y.qq.com/n/ryqq/playlist/1");
+  await page.getByLabel("歌单链接").fill("https://y.qq.com/n/ryqq/playlist/1");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("连接失败");
 });
@@ -128,13 +131,13 @@ test("accepts a Kuwo short share link in the shared input flow", async ({
   });
   await page.goto("/");
   const shareText = "酷我歌单 https://t.kuwo.cn/AbC123";
-  await page.getByLabel("公开歌单链接或酷狗码").fill(shareText);
-  await expect(page.getByText("已识别平台：酷我音乐")).toBeVisible();
+  await page.getByLabel("歌单链接").fill(shareText);
+  await expect(page.getByText("已识别：酷我音乐")).toBeVisible();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.locator(".playlist-name")).toContainText(
     "Kuwo short-link playlist",
   );
-  await expect(page.getByLabel("可编辑的歌曲文本")).toHaveValue(/歌曲 1/);
+  await expect(page.getByLabel("歌曲列表")).toHaveValue(/歌曲 1/);
   expect(submittedUrl).toBe(shareText);
   await page.screenshot({
     path: `test-results/${testInfo.project.name}-kuwo-shortlink.png`,
@@ -160,8 +163,8 @@ test("accepts a percent-encoded Kuwo link in the shared input flow", async ({
   });
   await page.goto("/");
   const encodedUrl = "https%3A%2F%2Fwww.kuwo.cn%2Fplaylist_detail%2F236289985";
-  await page.getByLabel("公开歌单链接或酷狗码").fill(encodedUrl);
-  await expect(page.getByText("已识别平台：酷我音乐")).toBeVisible();
+  await page.getByLabel("歌单链接").fill(encodedUrl);
+  await expect(page.getByText("已识别：酷我音乐")).toBeVisible();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.locator(".playlist-name")).toContainText(
     "Kuwo encoded-link playlist",
@@ -192,8 +195,8 @@ test("recognizes JSON-escaped share links without rewriting the input", async ({
   await page.goto("/");
   const shareText =
     '{"url":"https:\\/\\/music.douyin.com\\/qishui\\/share\\/playlist?auto_play_bgm=1\\u0026playlist_id=7203983736064622592"}';
-  await page.getByLabel("公开歌单链接或酷狗码").fill(shareText);
-  await expect(page.getByText("已识别平台：汽水音乐")).toBeVisible();
+  await page.getByLabel("歌单链接").fill(shareText);
+  await expect(page.getByText("已识别：汽水音乐")).toBeVisible();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.locator(".playlist-name")).toContainText(
     "Qishui JSON share",
@@ -217,14 +220,14 @@ test("accepts a Bodian public playlist share link", async ({
   );
   await page.goto("/");
   await page
-    .getByLabel("公开歌单链接或酷狗码")
+    .getByLabel("歌单链接")
     .fill(
       "https://h5app.kuwo.cn/m/bodian/collection.html?uid=45780003&playlistId=86749638&source=5&owerId=",
     );
-  await expect(page.getByText("已识别平台：波点音乐")).toBeVisible();
+  await expect(page.getByText("已识别：波点音乐")).toBeVisible();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.locator(".playlist-name")).toContainText("Bodian playlist");
-  await expect(page.getByLabel("可编辑的歌曲文本")).toHaveValue(/歌曲 1/);
+  await expect(page.getByLabel("歌曲列表")).toHaveValue(/歌曲 1/);
   await page.screenshot({
     path: `test-results/${testInfo.project.name}-bodian.png`,
     fullPage: true,
@@ -239,7 +242,7 @@ test("rejects Deezer links before making a playlist request", async ({
     return route.abort();
   });
   await page.goto("/");
-  const input = page.getByLabel("公开歌单链接或酷狗码");
+  const input = page.getByLabel("歌单链接");
   for (const link of [
     "https://www.deezer.com/en/playlist/5339620562",
     "https://link.deezer.com/s/32zD0iv1H70Dypq0V2AHe",
@@ -250,7 +253,7 @@ test("rejects Deezer links before making a playlist request", async ({
   }
   await page.getByRole("button", { name: "Switch to English" }).click();
   await expect(page.getByRole("alert")).toContainText(
-    "Enter a supported public playlist link",
+    "Please paste a supported public playlist link",
   );
   expect(requests).toBe(0);
 });
@@ -265,10 +268,10 @@ test("formats locally, reverses, edits and downloads the selected text", async (
   });
   await page.goto("/");
   await page
-    .getByLabel("公开歌单链接或酷狗码")
+    .getByLabel("歌单链接")
     .fill("分享歌单 https://y.qq.com/n/ryqq/playlist/1");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  const output = page.getByLabel("可编辑的歌曲文本");
+  const output = page.getByLabel("歌曲列表");
   await expect(output).toHaveValue(
     "歌曲 1 - Live - 歌手甲 / 歌手乙\n歌曲 2 - Live - 歌手甲 / 歌手乙",
   );
@@ -277,7 +280,7 @@ test("formats locally, reverses, edits and downloads the selected text", async (
   await expect(output).toHaveValue(
     "歌手甲 / 歌手乙 - 歌曲 2 - Live\n歌手甲 / 歌手乙 - 歌曲 1 - Live",
   );
-  await page.getByLabel("保留原始歌名").check();
+  await page.getByLabel("原始歌名").check();
   expect(await output.inputValue()).toContain("【平台注释】");
   expect(requests).toBe(1);
   await output.fill("手动编辑的歌曲");
@@ -301,14 +304,12 @@ test("shows incomplete counts and supports a final 1-track batch", async ({
     route.fulfill({ json: playlist(501, false) }),
   );
   await page.goto("/");
-  await page
-    .getByLabel("公开歌单链接或酷狗码")
-    .fill("https://y.qq.com/n/ryqq/playlist/1");
+  await page.getByLabel("歌单链接").fill("https://y.qq.com/n/ryqq/playlist/1");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  await expect(page.getByText("完整性未确认", { exact: true })).toBeVisible();
+  await expect(page.getByText("可能未完整获取", { exact: true })).toBeVisible();
   await expect(page.getByText("平台显示 531", { exact: false })).toBeVisible();
-  const batches = page.getByRole("radiogroup", { name: "分批导出" });
-  const all = batches.getByRole("radio", { name: "全部歌曲", exact: true });
+  const batches = page.getByRole("radiogroup", { name: "分批" });
+  const all = batches.getByRole("radio", { name: "全部", exact: true });
   const split = batches.getByRole("radio", {
     name: "每批 500 首",
     exact: true,
@@ -318,22 +319,22 @@ test("shows incomplete counts and supports a final 1-track batch", async ({
   await expect(all).toBeChecked();
   await split.check();
   expect(
-    (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+    (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
   ).toHaveLength(500);
   await page.getByRole("button", { name: "下一批" }).click();
-  expect(await page.getByLabel("可编辑的歌曲文本").inputValue()).toBe(
+  expect(await page.getByLabel("歌曲列表").inputValue()).toBe(
     "歌曲 501 - Live - 歌手甲 / 歌手乙",
   );
   await all.check();
   expect(
-    (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+    (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
   ).toHaveLength(501);
   await expect(page.getByRole("button", { name: "下一批" })).not.toBeVisible();
   await all.focus();
   await page.keyboard.press("ArrowRight");
   await expect(split).toBeChecked();
   expect(
-    (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+    (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
   ).toHaveLength(500);
   await expect(page.getByRole("button", { name: "上一批" })).toBeDisabled();
 });
@@ -344,14 +345,12 @@ test("discloses a short response from a large playlist", async ({ page }) => {
     route.fulfill({ json: body }),
   );
   await page.goto("/");
-  await page.getByRole("button", { name: "填入范例链接", exact: true }).click();
+  await page.getByRole("button", { name: "填入范例", exact: true }).click();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  await expect(page.getByText("完整性未确认", { exact: true })).toBeVisible();
-  await expect(page.locator(".result-heading")).toContainText(
-    "已获取 30 首歌曲",
-  );
+  await expect(page.getByText("可能未完整获取", { exact: true })).toBeVisible();
+  await expect(page.locator(".count-pill")).toContainText("30 首");
   await expect(page.getByText("平台显示 2800", { exact: false })).toBeVisible();
-  const output = page.getByLabel("可编辑的歌曲文本");
+  const output = page.getByLabel("歌曲列表");
   expect((await output.inputValue()).split("\n")).toHaveLength(30);
   await page.getByRole("radio", { name: "倒序", exact: true }).check();
   expect((await output.inputValue()).split("\n")[0]).toContain("歌曲 30");
@@ -374,7 +373,7 @@ test("shows an upstream timeout as a timeout", async ({ page }) => {
     }),
   );
   await page.goto("/");
-  await page.getByRole("button", { name: "填入范例链接", exact: true }).click();
+  await page.getByRole("button", { name: "填入范例", exact: true }).click();
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("获取超时");
   await expect(
@@ -402,19 +401,15 @@ test("cancels without stale data or an error and can retry", async ({
     await route.fulfill({ json: playlist() }).catch(() => {});
   });
   await page.goto("/");
-  await page
-    .getByLabel("公开歌单链接或酷狗码")
-    .fill("https://y.qq.com/n/ryqq/playlist/1");
+  await page.getByLabel("歌单链接").fill("https://y.qq.com/n/ryqq/playlist/1");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
   await firstRequest;
   await page.getByRole("button", { name: "取消", exact: true }).click();
   releaseFirst();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  await expect(page.getByLabel("可编辑的歌曲文本")).toBeEnabled();
-  expect(await page.getByLabel("可编辑的歌曲文本").inputValue()).toContain(
-    "歌曲 1",
-  );
+  await expect(page.getByLabel("歌曲列表")).toBeEnabled();
+  expect(await page.getByLabel("歌曲列表").inputValue()).toContain("歌曲 1");
 });
 test("persists the language preference", async ({ page }, testInfo) => {
   await page.route("https://img.shields.io/**", (route) =>
@@ -450,10 +445,10 @@ test("persists the language preference", async ({ page }, testInfo) => {
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(
     "Music Transfer",
   );
-  await expect(page.getByText("From", { exact: true })).toBeVisible();
+  await expect(page.getByText("From", { exact: true })).toBeHidden();
   await expect(
-    page.getByText("Transfer to Apple Music / YouTube Music / Spotify", {
-      exact: true,
+    page.getByRole("list", {
+      name: "Transfer to Apple Music / YouTube Music / Spotify",
     }),
   ).toBeVisible();
   const sources = page.getByRole("list", {
@@ -480,8 +475,8 @@ test("uses the previous Shanghai Sunday in both languages and keeps the example"
   await expect(
     page.getByText("赞赏榜 · 更新于 2026.11.08", { exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "填入范例链接", exact: true }).click();
-  await expect(page.getByLabel("公开歌单链接或酷狗码")).toHaveValue(
+  await page.getByRole("button", { name: "填入范例", exact: true }).click();
+  await expect(page.getByLabel("歌单链接")).toHaveValue(
     "http://163cn.tv/zoIxm3",
   );
   await page.getByRole("button", { name: "Switch to English" }).click();
@@ -514,18 +509,18 @@ test("shows Kugou's 10 of 12 preview as incomplete", async ({ page }) => {
   );
   await page.goto("/");
   await page
-    .getByLabel("公开歌单链接或酷狗码")
+    .getByLabel("歌单链接")
     .fill(
       "https://m.kugou.com/songlist/gcid_3zbivkavz4z072/?src_cid=3zbivkavz4z072&uid=606105881&chl=wechat&iszlist=1",
     );
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  await expect(page.getByText("完整性未确认", { exact: true })).toBeVisible();
+  await expect(page.getByText("可能未完整获取", { exact: true })).toBeVisible();
   await expect(page.getByText("平台显示 12", { exact: false })).toBeVisible();
   await expect(
-    page.getByText("该酷狗分享页仅提供公开预览。", { exact: false }),
+    page.getByText("这个酷狗分享页只显示部分歌曲", { exact: false }),
   ).toBeVisible();
   expect(
-    (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+    (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
   ).toHaveLength(10);
 });
 
@@ -550,21 +545,21 @@ test("replaces a Kugou preview with the complete twelve tracks on retry", async 
   });
   await page.goto("/");
   await page
-    .getByLabel("公开歌单链接或酷狗码")
+    .getByLabel("歌单链接")
     .fill("https://m.kugou.com/songlist/gcid_3zbivkavz4z072/");
   const fetch = page.getByRole("button", { name: "获取歌单", exact: true });
   await fetch.click();
-  await expect(page.getByText("完整性未确认", { exact: true })).toBeVisible();
+  await expect(page.getByText("可能未完整获取", { exact: true })).toBeVisible();
   await fetch.click();
-  await expect(page.getByText("完整性未确认", { exact: true })).toHaveCount(0);
-  await expect(
-    page.getByText("该酷狗分享页仅提供公开预览。", { exact: false }),
-  ).toHaveCount(0);
-  await expect(page.locator(".result-heading")).toContainText(
-    "已获取 12 首歌曲",
+  await expect(page.getByText("可能未完整获取", { exact: true })).toHaveCount(
+    0,
   );
+  await expect(
+    page.getByText("这个酷狗分享页只显示部分歌曲", { exact: false }),
+  ).toHaveCount(0);
+  await expect(page.locator(".count-pill")).toContainText("12 首");
   expect(
-    (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+    (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
   ).toHaveLength(12);
   expect(requests).toBe(2);
 });
@@ -580,21 +575,19 @@ test("accepts raw and labelled Kugou codes and exports all twelve tracks", async
     return route.fulfill({ json: result });
   });
   await page.goto("/");
-  const input = page.getByLabel("公开歌单链接或酷狗码");
+  const input = page.getByLabel("歌单链接");
   await expect(input).toHaveAttribute("placeholder", /酷狗码/);
   for (const code of ["40725013", "酷狗码：40725013"]) {
     await input.fill(code);
-    await expect(page.getByText("已识别平台：酷狗音乐")).toBeVisible();
+    await expect(page.getByText("已识别：酷狗音乐")).toBeVisible();
     await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-    await expect(page.locator(".result-heading")).toContainText(
-      "已获取 12 首歌曲",
-    );
+    await expect(page.locator(".count-pill")).toContainText("12 首");
     expect(
-      (await page.getByLabel("可编辑的歌曲文本").inputValue()).split("\n"),
+      (await page.getByLabel("歌曲列表").inputValue()).split("\n"),
     ).toHaveLength(12);
   }
   expect(inputs).toEqual(["40725013", "酷狗码：40725013"]);
-  const output = page.getByLabel("可编辑的歌曲文本");
+  const output = page.getByLabel("歌曲列表");
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "下载 TXT", exact: true }).click();
   const stream = await (await download).createReadStream();
@@ -623,18 +616,18 @@ test("explains expired Kugou codes in both languages and permits retry", async (
     return route.fulfill({ json: result });
   });
   await page.goto("/");
-  await page.getByLabel("公开歌单链接或酷狗码").fill("40725013");
+  await page.getByLabel("歌单链接").fill("40725013");
   await page.getByRole("button", { name: "获取歌单", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("酷狗码无效、已过期");
+  await expect(page.getByRole("alert")).toContainText("这个酷狗码无效或已过期");
   await expect(
     page.getByRole("button", { name: "复制结果", exact: true }),
   ).toBeDisabled();
   await page.getByRole("button", { name: "Switch to English" }).click();
   await expect(page.getByRole("alert")).toContainText(
-    "Kugou code is invalid, expired",
+    "This Kugou code is invalid or expired",
   );
   await page.getByRole("button", { name: "Get playlist", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await expect(page.locator(".result-heading")).toContainText("12 tracks");
+  await expect(page.locator(".count-pill")).toContainText("12 tracks");
   expect(calls).toBe(2);
 });
