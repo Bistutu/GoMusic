@@ -28,6 +28,16 @@ const exportOptions = reactive<ExportOptions>({
 const showStars = ref(true);
 const starsLoaded = ref(false);
 const t = computed(() => messages[language.value]);
+const destinationParts = computed(() => {
+  const raw = t.value.destinations;
+  const match = raw.match(/^(迁移至|Transfer to)\s+(.+)$/);
+  const prefix = match?.[1] ?? "";
+  const list = (match?.[2] ?? raw)
+    .split(/\s*\/\s*/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return { prefix, list };
+});
 watch(
   language,
   (value) => {
@@ -61,6 +71,7 @@ const errorMessage = computed(() => {
       <a class="brand" href="/" aria-label="GoMusic">GoMusic</a>
       <nav aria-label="GoMusic">
         <a
+          class="github-link"
           href="https://github.com/Bistutu/GoMusic"
           target="_blank"
           rel="noopener noreferrer"
@@ -103,15 +114,32 @@ const errorMessage = computed(() => {
     <main>
       <div class="page-intro">
         <h1>{{ t.title }}</h1>
-        <ul class="source-list" role="list" :aria-label="t.sources">
-          <li v-for="(source, index) in playlistSources" :key="source">
-            <span v-if="index === 0" class="source-prefix" aria-hidden="true">
-              {{ t.from }}
-            </span>
-            <span class="source-name">{{ t[source] }}</span>
-          </li>
-        </ul>
-        <p class="playlist-destinations">{{ t.destinations }}</p>
+        <div class="source-summary">
+          <ul class="source-list" role="list" :aria-label="t.sources">
+            <li v-for="(source, index) in playlistSources" :key="source">
+              <span v-if="index === 0" class="source-prefix" aria-hidden="true">
+                {{ t.from }}
+              </span>
+              <span class="source-name">{{ t[source] }}</span>
+            </li>
+          </ul>
+          <ul
+            class="source-list destination-list playlist-destinations"
+            role="list"
+            :aria-label="t.destinations"
+          >
+            <li v-for="(dest, index) in destinationParts.list" :key="dest">
+              <span
+                v-if="index === 0 && destinationParts.prefix"
+                class="source-prefix"
+                aria-hidden="true"
+              >
+                {{ destinationParts.prefix }}
+              </span>
+              <span class="source-name">{{ dest }}</span>
+            </li>
+          </ul>
+        </div>
       </div>
       <PlaylistForm
         v-model="link"
